@@ -2,6 +2,8 @@
 #include "store.hpp"
 #include "sql.hpp"
 #include "exact.hpp"
+#include "fp_screen.hpp"
+#include <cstdio>
 #include <cstdlib>
 #include <numeric>
 
@@ -30,6 +32,9 @@ class Search {
     const bool no_flat_ = enabled("MV_NO_FLAT"), no_heap_ = enabled("MV_FULL_SORT"),
                no_postings_ = enabled("MV_NO_POSTINGS"), no_mapping_=enabled("MV_NO_MAPPING"),
                no_reuse_=enabled("MV_NO_PROJECT_REUSE");
+    const bool float_screen_=!enabled("MV_NO_FP_SCREEN");
+    const bool verify_=enabled("MV_CERT_VERIFY_ALL"), stats_=verify_ || enabled("MV_CERT_STATS");
+    uint64_t shortlisted_=0,rejected_=0,checked_=0;
     size_t budget_ = 8u << 20;
     struct Flat {
         Table *owner=nullptr;
@@ -38,8 +43,13 @@ class Search {
         JournalMap mapping;
         std::vector<uint32_t> offsets;
         int grouped=-1;
+        ScanRange range;
         std::map<Value, std::vector<uint32_t>> groups;
     } flat_;
+    const char *address(size_t i,size_t dim) const {
+        if (flat_.mapping) return flat_.mapping.get()+flat_.offsets[i];
+        return reinterpret_cast<const char *>(flat_.vectors.data()+i*dim);
+    }
     bool prepare(Table &t) {
         if (no_flat_ || t.vector_col < 0) return false;
         if (flat_.owner == &t) return true;
@@ -65,6 +75,11 @@ class Search {
                 std::memcpy(flat_.vectors.data()+start,bytes.data(),bytes.size());
             }
         }
+#if defined(__x86_64__)
+        if (float_screen_ && vectorized_kernel()) {
+            for (size_t i=0;i<count;++i) flat_.range.observe(address(i,dim),dim);
+        }
+#endif
         flat_.owner=&t;
         return true;
     }
@@ -136,10 +151,44 @@ class Search {
         const bool eligible=q.where.empty() || (q.where.size()==1 && q.where[0].op=="=");
         bool found_fast=false;
         if (eligible && prepare(t)) {
+#if defined(__x86_64__)
+            bool screened=false;
+            double factor=1.0,last=-1.0,threshold=0.0;
+            std::optional<Key> exact_guard; Words guard_words{};Vec verify_values;
+            if (float_screen_ && !no_heap_ && vectorized_kernel()) {
+                ScanRange query_range;query_range.observe(reinterpret_cast<const char *>(e.query.data()),dim);
+                screened=float_scan_allowed(flat_.range,query_range,dim);
+                if (screened) factor=float_screen_factor(dim);
+            }
+#endif
             auto visit=[&](size_t i) {
-                const void *v=flat_.mapping?static_cast<const void *>(flat_.mapping.get()+flat_.offsets[i])
-                                            :static_cast<const void *>(flat_.vectors.data()+i*dim);
-                record(flat_.keys[i],squared_distance(v,e.query.data(),dim));
+                const char *row=address(i,dim);
+#if defined(__x86_64__)
+                if (screened && hits.size()==q.limit) {
+                    const double radius=hits.front().first;
+                    if (last!=radius) {
+                        last=radius;threshold=std::nextafter(radius*factor,std::numeric_limits<double>::infinity());
+                    }
+                    const float approx=approximate_squared(row,e.query.data(),dim);
+                    if (stats_) ++shortlisted_;
+                    if (std::isfinite(approx) && double(approx)>threshold) {
+                        if (stats_) ++rejected_;
+                        if (verify_) {
+                            const Key guard=hits.front().second;
+                            if (!exact_guard || *exact_guard!=guard) {
+                                auto full=db_.row(t,guard,t.rows.at(guard));
+                                guard_words=exact_squared(std::get<Vec>(full[e.col]),e.query);exact_guard=guard;
+                            }
+                            verify_values.resize(dim);std::memcpy(verify_values.data(),row,dim*sizeof(float));
+                            if (compare_words(exact_squared(verify_values,e.query),guard_words)<=0)
+                                fail("internal_error","unjustified FP32 rejection");
+                            ++checked_;
+                        }
+                        return;
+                    }
+                }
+#endif
+                record(flat_.keys[i],squared_distance(row,e.query.data(),dim));
             };
             if (q.where.empty()) {
                 for (size_t i=0;i<flat_.keys.size();++i) visit(i);
@@ -183,6 +232,11 @@ public:
             Key n=integer(s); if (n>=0) budget_=static_cast<size_t>(n);
         }
         for (const auto &t:db_.tables()) if (!t->index_name.empty()) prepare(*t);
+    }
+    ~Search() {
+        if (stats_ && shortlisted_)
+            std::fprintf(stderr,"MV_FP_STATS %llu %llu %llu\n",static_cast<unsigned long long>(shortlisted_),
+                         static_cast<unsigned long long>(rejected_),static_cast<unsigned long long>(checked_));
     }
     void reset() { flat_={}; }
     void build(Table &t) { prepare(t); }
