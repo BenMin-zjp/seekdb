@@ -53,5 +53,7 @@ python3 protocol_check/run.py --image minivectordb:local --output public-results
 
 性能负载由 `tests/make_fixture.py` 生成，需要 NumPy。计时工具 `tests/benchmark.py` 只用 Python 标准库，分别测量写入及查询的整阶段耗时、I/O 和峰值内存，另外核验重启后的全部记录和每个查询返回的主键与距离。正式成绩需要平台隐藏用例、固定基线和同场排名。[公开用例说明](mysqltest/README.md)
 
+本轮加赛估分需要分别执行组织方的写入和查询参考实现，并与本版使用同一硬件、配额、存储、数据和计量流程。此前报出的 6420.18 和 6435.61 使用了本项目自行编写的扫描实现作为参照，现已撤回。当前可核对的结果是本版自身的耗时、I/O、峰值内存和正确性；官方分母尚待取得。
+
 主键目录与普通排序的记录引用随行数增长。一个请求的返回结果在内存中编码为一行 JSON。日志按事务追加，大量反复更新会增加磁盘占用。并发客户端和断电恢复超出本题的故障模型。本轮 Prompt 的可见对话及验证证据保存在 [agent/conversation.json](agent/conversation.json)。
 
