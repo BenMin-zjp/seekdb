@@ -28,12 +28,15 @@ inline Json project(const Row &r, const std::vector<Expr> &p) {
 class Search {
     Store &db_;
     const bool no_flat_ = enabled("MV_NO_FLAT"), no_heap_ = enabled("MV_FULL_SORT"),
-               no_postings_ = enabled("MV_NO_POSTINGS");
+               no_postings_ = enabled("MV_NO_POSTINGS"), no_mapping_=enabled("MV_NO_MAPPING"),
+               no_reuse_=enabled("MV_NO_PROJECT_REUSE");
     size_t budget_ = 8u << 20;
     struct Flat {
         Table *owner=nullptr;
         std::vector<Key> keys;
         Vec vectors;
+        JournalMap mapping;
+        std::vector<uint32_t> offsets;
         int grouped=-1;
         std::map<Value, std::vector<uint32_t>> groups;
     } flat_;
@@ -41,15 +44,26 @@ class Search {
         if (no_flat_ || t.vector_col < 0) return false;
         if (flat_.owner == &t) return true;
         size_t dim=t.cols[t.vector_col].width;
-        if (t.rows.size() > budget_/(dim*sizeof(float)+sizeof(Key))) return false;
+        const size_t count=t.rows.size();
+        if (count>UINT32_MAX) return false;
         flat_={};
-        flat_.keys.reserve(t.rows.size());
-        flat_.vectors.reserve(t.rows.size()*dim);
+        if (!no_mapping_ && count<=budget_/(sizeof(Key)+sizeof(uint32_t)))
+            flat_.mapping=db_.map_prefix(budget_-count*(sizeof(Key)+sizeof(uint32_t)));
+        if (flat_.mapping) flat_.offsets.reserve(count);
+        else {
+            if (count>budget_/(dim*sizeof(float)+sizeof(Key))) return false;
+            flat_.vectors.reserve(count*dim);
+        }
+        flat_.keys.reserve(count);
         for (auto [key,ref] : t.rows) {
-            auto r=db_.row(t,key,ref);
-            const auto &v=std::get<Vec>(r[t.vector_col]);
             flat_.keys.push_back(key);
-            flat_.vectors.insert(flat_.vectors.end(),v.begin(),v.end());
+            auto bytes=db_.field(t,ref,t.vector_col,flat_.mapping);
+            if (flat_.mapping) flat_.offsets.push_back(static_cast<uint32_t>(bytes.data()-flat_.mapping.get()));
+            else {
+                size_t start=flat_.vectors.size();
+                flat_.vectors.resize(start+dim);
+                std::memcpy(flat_.vectors.data()+start,bytes.data(),bytes.size());
+            }
         }
         flat_.owner=&t;
         return true;
@@ -58,13 +72,19 @@ class Search {
         if (no_postings_) return false;
         if (flat_.grouped==static_cast<int>(col)) return true;
         flat_.groups.clear(); flat_.grouped=-1;
-        size_t bytes=flat_.keys.size()*sizeof(Key)+flat_.vectors.size()*sizeof(float);
+        size_t bytes=flat_.keys.size()*sizeof(Key)+flat_.vectors.size()*sizeof(float)
+                     +flat_.offsets.size()*sizeof(uint32_t)+flat_.mapping.get_deleter().length;
         for (uint32_t i=0;i<flat_.keys.size();++i) {
             auto key=flat_.keys[i];
-            auto r=db_.row(t,key,t.rows.at(key));
-            auto [it,created]=flat_.groups.try_emplace(r[col]);
+            Value value=key;
+            if (col!=t.pk) {
+                auto bytes=db_.field(t,t.rows.at(key),col,flat_.mapping);
+                if (t.cols[col].type==Type::integer) value=Reader{bytes}.get<Key>();
+                else value=std::string(bytes);
+            }
+            auto [it,created]=flat_.groups.try_emplace(std::move(value));
             if (created) {
-                auto str=std::get_if<std::string>(&r[col]);
+                auto str=std::get_if<std::string>(&it->first);
                 bytes+=128+(str?str->size():0);
             }
             auto &ids=it->second;
@@ -117,7 +137,9 @@ class Search {
         bool found_fast=false;
         if (eligible && prepare(t)) {
             auto visit=[&](size_t i) {
-                record(flat_.keys[i],squared_distance(flat_.vectors.data()+i*dim,e.query.data(),dim));
+                const void *v=flat_.mapping?static_cast<const void *>(flat_.mapping.get()+flat_.offsets[i])
+                                            :static_cast<const void *>(flat_.vectors.data()+i*dim);
+                record(flat_.keys[i],squared_distance(v,e.query.data(),dim));
             };
             if (q.where.empty()) {
                 for (size_t i=0;i<flat_.keys.size();++i) visit(i);
@@ -136,7 +158,23 @@ class Search {
         std::sort(hits.begin(),hits.end(),less);
         if (hits.size()>q.limit) hits.resize(q.limit);
         Json rows=Json::array();
-        for (auto [_,key]:hits) rows.push_back(project(db_.row(t,key,t.rows.at(key)),q.projection));
+        std::vector<bool> reuse;
+        for (const auto &p:q.projection) reuse.push_back(!no_reuse_ && p.distance() && p.col==e.col && p.query==e.query);
+        for (auto [distance,key]:hits) {
+            if (no_reuse_) { rows.push_back(project(db_.row(t,key,t.rows.at(key)),q.projection)); continue; }
+            Json line=Json::array();
+            std::optional<Row> row;
+            for (size_t i=0;i<q.projection.size();++i) {
+                const auto &p=q.projection[i];
+                if (reuse[i]) line.push_back(std::sqrt(distance));
+                else if (!p.distance() && p.col==t.pk) line.push_back(key);
+                else {
+                    if (!row) row=db_.row(t,key,t.rows.at(key));
+                    line.push_back(p.distance()?Json(std::sqrt(p.squared(*row))):json_value((*row)[p.col]));
+                }
+            }
+            rows.push_back(std::move(line));
+        }
         return rows;
     }
 public:

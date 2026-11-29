@@ -18,7 +18,9 @@ PLANS={"base":{"MV_NO_FLAT":"1","MV_FULL_SORT":"1","MV_NO_POSTINGS":"1","MV_SCAL
        "heap":{"MV_NO_FLAT":"1"},"flat_sort":{"MV_FULL_SORT":"1"},
        "flat_no_postings":{"MV_NO_POSTINGS":"1"},"full":{},
        "no_vector_cache":{"MV_NO_FLAT":"1"},"scalar":{"MV_SCALAR":"1"},
-       "slow_quote":{"MV_SLOW_QUOTE":"1"},"previous":{"MV_SCALAR":"1","MV_SLOW_QUOTE":"1"}}
+       "slow_quote":{"MV_SLOW_QUOTE":"1"},"previous":{"MV_SCALAR":"1","MV_SLOW_QUOTE":"1"},
+       "copied_vectors":{"MV_NO_MAPPING":"1"},"reproject":{"MV_NO_PROJECT_REUSE":"1"},
+       "copied_reproject":{"MV_NO_MAPPING":"1","MV_NO_PROJECT_REUSE":"1"}}
 
 
 def packet(i,sql):
@@ -83,18 +85,30 @@ def phase(name,args,f,fixture_wires):
         cg=group(args.cgroup)
         env=dict(PLANS[args.plan])
         c=None
+        samples={}
+        def sample_memory(label):
+            if args.memory_breakdown and cg is not None:
+                stat=dict(line.split() for line in (cg/"memory.stat").read_text().splitlines())
+                samples[label]=dict(current=int((cg/"memory.current").read_text()),
+                                    peak=int((cg/"memory.peak").read_text()),anon=int(stat["anon"]),file=int(stat["file"]))
         try:
             c=Client(args.binary,data,env,cg)
             c.sql(f["create"])
             if name=="query":
                 for sql in f["batches"]: c.sql(sql)
+                sample_memory("after_load")
                 c.sql(f["index"])
+                sample_memory("after_index")
                 for sql in f["sql"][:8]: c.sql(sql)
+                sample_memory("after_warmup")
             wires=fixture_wires[name]
             start=time.perf_counter()
             observed=[exchange(c,w) for w in wires]
             elapsed=time.perf_counter()-start
             res=dict(T=elapsed)
+            if samples:
+                sample_memory("after_query")
+                res["memory_samples"]=samples
             if cg is None: res.update(proc_usage(c.proc))
             c.stop()
             if cg is not None:
@@ -132,6 +146,7 @@ def main():
     p.add_argument("--plan",choices=PLANS,default="full")
     p.add_argument("--cgroup")
     p.add_argument("--temp")
+    p.add_argument("--memory-breakdown",action="store_true")
     a=p.parse_args(); a.binary=a.binary.resolve()
     if a.cgroup=="delegated":
         suffix=Path("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip("/")

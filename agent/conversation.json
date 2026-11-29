@@ -382,6 +382,62 @@
       "recipient": "队员",
       "timestamp": "2026-11-29T01:25:23.689Z",
       "content": "我按 `oceanbase-finals` 把这次更正纳入最终源码包和 Prompt 记录，并从冻结版本复验公开用例。性能部分沿用已经逐项核对的六项数据，官方估分保持空缺。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1129",
+      "role": "队员",
+      "recipient": "AI",
+      "timestamp": "2026-11-29T01:28:07.583Z",
+      "content": "不用算分了，直接持续优化，越来越好就行了。每次大的优化之后都记得给我给Prompt的交接包。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1131",
+      "role": "AI",
+      "recipient": "队员",
+      "timestamp": "2026-11-29T01:28:14.898Z",
+      "content": "收到。后续直接看耗时、I/O、峰值内存和正确性。上一版查询快了 86.14%，查询峰值内存也涨了 50.19%。这一轮我和顾问先查这部分内存能否省下，再用同一批查询验证对速度的影响。每次保留大的改进后，我都会交付对应版本的 Prompt 包。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1148",
+      "role": "AI",
+      "recipient": "顾问",
+      "timestamp": "2026-11-29T01:28:26.330Z",
+      "content": "队员刚要求“不用算分了，直接持续优化，越来越好就行了。每次大的优化之后都记得给我给Prompt的交接包。” 本轮以已冻结的 fe4a8ecb1 作为起点，原查询批次 211.71 ms、查询峰值 13.758 MiB，写入 386.33 ms。请读决赛模拟_MiniVectorDB_20261129 当前源码和 tests/benchmark.py，独立判断减少查询峰值内存、查询或写入用时的两个可落地方案，并指出最敏感的正确性反例和实测方法。只读，不打扰计时、不跑性能、不评分，也无需查基线；请用可核对的函数、数据布局和机制给我短回信。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1178",
+      "role": "顾问",
+      "recipient": "AI",
+      "timestamp": "2026-11-29T01:30:07.646Z",
+      "content": "建议试两条可独立关闭的路线。① `Search::prepare` 把日志里的 float32 又复制到 `flat_.vectors`，1万×128 正好 4.88 MiB。给受大小限制的文件映射建 `{key, vector_offset}` 目录，直接从有效行字节取向量，保留现有连续缓存作对照；变长 VARCHAR 前缀导致向量未对齐，标量和 SIMD 均用安全的非对齐读取，写入/回滚/截断时使视图失效。主要反例是更新后删除再插同主键、回滚后重建，外加超长 VARCHAR 和 127/129 维。② `parse_vector` 每个普通十进制调用 `from_chars(float)`。可给短十进制开精确快路：无指数、十进制无符号分子与 10^小数位都 ≤2^24 时两者可精确转 float，IEEE 单次除法给正确舍入；保留负零，其他输入整个数字走原解析。独立测 JSONL 写入与存储摘要，重点测中点两侧、负零、指数、float32 边界及整数大于 2^24。按相同 seed 交错各三轮，分别报写入 T、查询 T/M 及两组 TopK；主/留出外再测非二进制小数和带长正文的碎片表。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1187",
+      "role": "顾问",
+      "recipient": "AI",
+      "timestamp": "2026-11-29T01:30:21.427Z",
+      "content": "`benchmark.phase()` 的查询 memory.peak 从装载起就累积。缓存实验可在驱动侧另记加载结束、CREATE INDEX 后、首次过滤后的 memory.current 和 memory.stat 的 anon/file，最终仍比完整周期峰值；新映射借用的是已计入 cgroup 的日志页，这样能确认下降来自匿名复制的消除，并查出归属转移。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1189",
+      "role": "顾问",
+      "recipient": "AI",
+      "timestamp": "2026-11-29T01:30:21.431Z",
+      "content": "已向主模型提交两个独立候选。查询侧直接读取日志中的 float32 向量，目标是省去当前 1 万行、128 维数据的 **4.88 MiB 匿名副本**。写入侧为可精确表示的短十进制增加单次舍入路径，其余输入沿用原解析。\n\n最敏感的回归分别是删除、重插、回滚后读到过期向量，以及十进制中点附近舍入改变 TopK。建议在同机交错复测写入耗时、查询耗时和完整查询阶段峰值内存，同时用独立真值核对结果。此次为只读审查，收益尚待实测。"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1192",
+      "role": "AI",
+      "recipient": "队员",
+      "timestamp": "2026-11-29T01:30:51.841Z",
+      "content": "上一版的交接包已冻结，包含主模型与顾问的实际对话、改进实测记录、六项原始指标索引，以及与源码同一提交的 `agent/conversation.json`。[下载 Prompt 交接包](D:/13825/OceanBase比赛/决赛模拟实测_20261129/交付/Prompt交接包_逐项对照_fe4a8ecb19.zip)"
+    },
+    {
+      "id": "01a224bb-95a1-77a2-a10d-60d6add2d088#L1287",
+      "role": "AI",
+      "recipient": "队员",
+      "timestamp": "2026-11-29T01:36:05.542Z",
+      "content": "第一轮改动把主负载的查询峰值从 **13.758 MiB 降到 9.219 MiB**，同一批 1,000 次查询从 **224.29 ms 降到 187.84 ms**。换种子和换成 127 维连续坐标后，两项仍然都下降。写入耗时在留出集上增加了 5.10%，我会一并记进交接包。"
     }
   ],
   "experiments": [
@@ -520,6 +576,70 @@
       "check": "取三轮同机的六项原始指标逐项计算相对原自写扫描版的变化",
       "output": "{\"reference\":\"本次自写逐行扫描版，先前 6420.18 使用的本机参照\",\"method\":\"每版各三轮，同一输入。各指标独立取三轮中位数。变化为优化版减扫描版，百分比分母为扫描版。\",\"comparisons\":[{\"phase\":\"write\",\"metric\":\"T\",\"unit\":\"seconds\",\"before\":0.41269934199999625,\"after\":0.3863255310000113,\"change\":-0.026373810999984926,\"change_percent\":-6.390562890692752},{\"phase\":\"write\",\"metric\":\"B\",\"unit\":\"bytes\",\"before\":5849088,\"after\":5849088,\"change\":0,\"change_percent\":0.0},{\"phase\":\"write\",\"metric\":\"M\",\"unit\":\"bytes\",\"before\":9396224,\"after\":9494528,\"change\":98304,\"change_percent\":1.046207497820401},{\"phase\":\"query\",\"metric\":\"T\",\"unit\":\"seconds\",\"before\":1.5277574159999858,\"after\":0.2117129380001188,\"change\":-1.316044477999867,\"change_percent\":-86.14224118417758},{\"phase\":\"query\",\"metric\":\"B\",\"unit\":\"bytes\",\"before\":5853184,\"after\":5853184,\"change\":0,\"change_percent\":0.0},{\"phase\":\"query\",\"metric\":\"M\",\"unit\":\"bytes\",\"before\":9605120,\"after\":14426112,\"change\":4820992,\"change_percent\":50.191897654584224}]}",
       "role": "工具"
+    },
+    {
+      "id": "cycle-r1-changes",
+      "source": "持续优化/r1/性能实测.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "同机交错三轮，重启校验全量行摘要，所有查询逐条与独立真值比较",
+      "output": "{\"main\":{\"old\":{\"write\":{\"T\":0.3819131870000092,\"B\":5849088,\"M\":9494528},\"query\":{\"T\":0.22429125799999383,\"B\":5853184,\"M\":14426112}},\"new\":{\"write\":{\"T\":0.38101373899996815,\"B\":5849088,\"M\":9490432},\"query\":{\"T\":0.18783921300001793,\"B\":5853184,\"M\":9666560}},\"percent\":{\"write\":{\"T\":-0.23551111369218733,\"B\":0.0,\"M\":-0.04314063848144953},\"query\":{\"T\":-16.252102433692222,\"B\":0.0,\"M\":-32.99261783077797}},\"recall\":{\"filtered\":1,\"unfiltered\":1},\"seed\":20261129},\"holdout\":{\"old\":{\"write\":{\"T\":0.35422567299997354,\"B\":5849088,\"M\":9490432},\"query\":{\"T\":0.2167386269999838,\"B\":5853184,\"M\":14286848}},\"new\":{\"write\":{\"T\":0.3722999389999586,\"B\":5849088,\"M\":9523200},\"query\":{\"T\":0.181851120000033,\"B\":5853184,\"M\":9527296}},\"percent\":{\"write\":{\"T\":5.102472061641456,\"B\":0.0,\"M\":0.3452740612861459},\"query\":{\"T\":-16.096580237150533,\"B\":0.0,\"M\":-33.31422018348624}},\"recall\":{\"filtered\":1,\"unfiltered\":1},\"seed\":92137},\"continuous\":{\"old\":{\"write\":{\"T\":0.2207909149999523,\"B\":3485696,\"M\":7000064},\"query\":{\"T\":0.0716112620000331,\"B\":3489792,\"M\":9703424}},\"new\":{\"write\":{\"T\":0.22222065199997587,\"B\":3485696,\"M\":7000064},\"query\":{\"T\":0.0613966180000034,\"B\":3489792,\"M\":7000064}},\"percent\":{\"write\":{\"T\":0.6475524593137755,\"B\":0.0,\"M\":0.0},\"query\":{\"T\":-14.264018975150826,\"B\":0.0,\"M\":-27.859856479527227}},\"recall\":{\"filtered\":1,\"unfiltered\":1},\"seed\":458219}}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-ablation",
+      "source": "持续优化/r1/性能实测.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "每种开关三轮整批查询时间、峰值与建索引后的内存归属",
+      "output": "{\"old\":{\"query_seconds\":0.22429125799999383,\"query_peak_bytes\":14426112,\"after_index\":{\"anon\":6549504,\"file\":7417856}},\"new\":{\"query_seconds\":0.18783921300001793,\"query_peak_bytes\":9666560,\"after_index\":{\"anon\":1429504,\"file\":7417856}},\"copy\":{\"query_seconds\":0.17989336100004039,\"query_peak_bytes\":14434304,\"after_index\":{\"anon\":6553600,\"file\":7417856}},\"reproject\":{\"query_seconds\":0.21140938199999937,\"query_peak_bytes\":9490432,\"after_index\":{\"anon\":1425408,\"file\":7417856}},\"neither\":{\"query_seconds\":0.2540289909999842,\"query_peak_bytes\":14434304,\"after_index\":{\"anon\":6553600,\"file\":7417856}}}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-public",
+      "source": "持续优化/r1/公开用例/result.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "同一候选镜像运行官方公开驱动",
+      "output": "{\"passed\":true,\"count\":20,\"cases\":[\"sql_crud\",\"sql_comparisons\",\"sql_ordering\",\"sql_empty\",\"sql_primary_key\",\"sql_unicode\",\"sql_bigint\",\"sql_unsupported\",\"storage_restart\",\"vector_euclidean\",\"transaction_commit\",\"transaction_rollback\",\"storage_mutations\",\"storage_multiple_tables\",\"vector_ties_and_filter\",\"vector_float32\",\"vector_index_maintenance\",\"transaction_failed_insert\",\"transaction_autocommit_atomic\",\"transaction_shutdown_rollback\"]}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-mapped_search",
+      "source": "持续优化/r1/mapped_search.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "以独立真值、边界或恢复结果核验同一二进制",
+      "output": "{\"passed\":true,\"queries\":480,\"dimensions\":[1,9,127,129],\"oracle\":\"exact integer sums, separate square roots and independent key ordering\",\"binary_sha256\":\"23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c\"}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-boundaries",
+      "source": "持续优化/r1/boundaries.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "以独立真值、边界或恢复结果核验同一二进制",
+      "output": "{\"binary_sha256\":\"23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c\",\"checks\":{\"float32_extremes_int64\":[[-9223372036854775808,0.0],[0,3.0000000054977558e+38],[9223372036854775807,6.0000000109955115e+38]],\"rejected_bad_vectors_strings_bigint\":11,\"committed_vector_and_uncommitted_delete_after_two_kills\":[[0,0.0],[-9223372036854775808,3.0000000054977558e+38]],\"ddl_rollback_and_trailing_sql_atomicity\":true,\"escaped_and_empty_sql_strings\":true,\"filter_ties_K_exceeds_matches_cache_and_disk\":[[3,1.0],[8,1.0]],\"commit_without_response_all_or_none\":8}}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-precision",
+      "source": "持续优化/r1/precision.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "以独立真值、边界或恢复结果核验同一二进制",
+      "output": "{\"decimal_expected\":[2,1],\"decimal_observed\":[[2,0.0],[1,1.1920928955078125e-07]],\"exact_squared_distance\":\"18014398509481987\",\"ties\":{\" LIMIT 1\":[[1,134217728.0]],\" ASC\":[[1,134217728.0],[2,134217728.0]],\" DESC\":[[1,134217728.0],[2,134217728.0]]},\"passed\":true}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-rational_oracle",
+      "source": "持续优化/r1/rational_oracle.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "以独立真值、边界或恢复结果核验同一二进制",
+      "output": "{\"passed\":true,\"queries\":240,\"binary_sha256\":\"23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c\",\"oracle\":\"Fraction over independently rounded binary32 inputs\",\"dimension\":13,\"seed\":77319}",
+      "role": "工具"
+    },
+    {
+      "id": "cycle-r1-spill",
+      "source": "持续优化/r1/spill.json",
+      "version": "23d43630542579916a928f32e6661523f9ef505f4b535d3d18c4a1919f6dbd0c",
+      "check": "以独立真值、边界或恢复结果核验同一二进制",
+      "output": "{\"rows\":4096,\"text_bytes_per_row\":16384,\"address_limit_MiB\":48,\"journal_before_update_bytes\":67231832,\"modified\":4096,\"recovery_read_bytes_at_stop\":66352,\"long_text_sort_checked\":4096,\"passed\":true}",
+      "role": "工具"
     }
   ],
   "limitations": "本地模拟，无官方成绩。技术方案、代码、顾问建议及 AI 自测按实际来源标注。未收录隐藏推理、密钥及与本题无关的内容。",
@@ -568,6 +688,22 @@
         "measured-metric-changes"
       ],
       "conclusion": "队员指出应使用同配置的官方参考。AI 与顾问查证公开来源，撤回估分，逐项复算同机两个自研版本的数据。"
+    },
+    {
+      "topic": "去掉匿名向量副本，减少已命中结果的重读。观察写入、查询六项指标及精确性。",
+      "proposed_by": "AI、顾问",
+      "implemented_by": "AI",
+      "tests": [
+        "cycle-r1-changes",
+        "cycle-r1-ablation",
+        "cycle-r1-public",
+        "cycle-r1-mapped_search",
+        "cycle-r1-boundaries",
+        "cycle-r1-precision",
+        "cycle-r1-rational_oracle",
+        "cycle-r1-spill"
+      ],
+      "conclusion": "保留按日志偏移读取与复用命中距离。主负载和两个独立负载均降低查询耗时和峰值内存。连续副本的主负载查询略快，但多用约 4.5 MiB。留出集写入中位耗时增加 5.10%。"
     }
   ],
   "score_correction": {

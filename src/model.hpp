@@ -96,22 +96,28 @@ inline int scalar_compare(const Value &a, const Value &b) {
     }
     return std::get<std::string>(a).compare(std::get<std::string>(b));
 }
-inline double scalar_distance(const float *a, const float *b, size_t n) {
+// Journal vectors can follow variable-length text and start at any byte offset.
+inline double scalar_distance(const char *a, const float *b, size_t n) {
     double sum = 0;
     for (size_t i = 0; i < n; ++i) {
-        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        float value;
+        std::memcpy(&value,a+i*sizeof(float),sizeof(value));
+        const double d = static_cast<double>(value) - static_cast<double>(b[i]);
         sum += d * d;
     }
     return sum;
 }
 #if defined(__x86_64__)
-__attribute__((target("avx2"))) inline double avx_distance(const float *a,const float *b,size_t n) {
+__attribute__((target("avx2"))) inline double avx_distance(const char *a,const float *b,size_t n) {
     __m256d even=_mm256_setzero_pd(),odd=_mm256_setzero_pd();
     size_t i=0;
     for (;i+8<=n;i+=8) {
-        const auto x=_mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(a+i)),
+        __m128 first,second;
+        std::memcpy(&first,a+i*sizeof(float),sizeof(first));
+        std::memcpy(&second,a+(i+4)*sizeof(float),sizeof(second));
+        const auto x=_mm256_sub_pd(_mm256_cvtps_pd(first),
                                     _mm256_cvtps_pd(_mm_loadu_ps(b+i)));
-        const auto y=_mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(a+i+4)),
+        const auto y=_mm256_sub_pd(_mm256_cvtps_pd(second),
                                     _mm256_cvtps_pd(_mm_loadu_ps(b+i+4)));
         even=_mm256_add_pd(even,_mm256_mul_pd(x,x));
         odd=_mm256_add_pd(odd,_mm256_mul_pd(y,y));
@@ -119,7 +125,7 @@ __attribute__((target("avx2"))) inline double avx_distance(const float *a,const 
     double lanes[4];
     _mm256_storeu_pd(lanes,_mm256_add_pd(even,odd));
     double sum=(lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
-    return sum+scalar_distance(a+i,b+i,n-i);
+    return sum+scalar_distance(a+i*sizeof(float),b+i,n-i);
 }
 #endif
 inline bool vectorized_kernel() {
@@ -133,7 +139,8 @@ inline bool vectorized_kernel() {
     return false;
 #endif
 }
-inline double squared_distance(const float *a,const float *b,size_t n) {
+inline double squared_distance(const void *coordinates,const float *b,size_t n) {
+    const auto *a=static_cast<const char *>(coordinates);
 #if defined(__x86_64__)
     if (vectorized_kernel() && n>=8) return avx_distance(a,b,n);
 #endif
@@ -141,6 +148,21 @@ inline double squared_distance(const float *a,const float *b,size_t n) {
 }
 inline Json json_value(const Value &v) {
     return std::visit([](const auto &x) -> Json { return x; }, v);
+}
+inline std::string_view packed_field(const Table &t,std::string_view body,unsigned col) {
+    const auto vector_bytes=size_t(t.cols[col].width)*sizeof(float);
+    if (col+1==t.cols.size() && t.cols[col].type==Type::vector && body.size()>=vector_bytes)
+        return body.substr(body.size()-vector_bytes);
+    Reader reader{body};
+    for (unsigned i=0;i<t.cols.size();++i) {
+        if (i==t.pk) continue;
+        size_t count=sizeof(Key);
+        if (t.cols[i].type==Type::text) count=reader.get<uint32_t>();
+        else if (t.cols[i].type==Type::vector) count=size_t(t.cols[i].width)*sizeof(float);
+        auto bytes=reader.take(count);
+        if (i==col) return bytes;
+    }
+    throw std::logic_error("missing packed column");
 }
 inline std::string pack_row(const Table &t, const Row &row) {
     std::string out;

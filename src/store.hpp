@@ -7,11 +7,17 @@
 #include <span>
 #include <system_error>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace mv {
 enum class Op : uint8_t { create = 1, put, erase, index };
 struct Change { Op op; uint32_t table; Key key; std::string body; };
+struct UnmapJournal {
+    size_t length=0;
+    void operator()(const char *data) const noexcept { munmap(const_cast<char *>(data),length); }
+};
+using JournalMap=std::unique_ptr<const char,UnmapJournal>;
 class Store {
     static constexpr uint64_t footer = 0x31676f4c4244564dULL;
     static constexpr size_t record_header = 17;
@@ -138,6 +144,18 @@ public:
     bool exists(const std::string &name) const { return names_.count(lower(name)); }
     const auto &tables() const { return tables_; }
     Row row(const Table &table, Key key, Ref r) { return unpack_row(table, key, view(r.pos, r.size)); }
+    JournalMap map_prefix(size_t limit) const {
+        if (!end_ || end_>limit || end_>UINT32_MAX) return {};
+        auto memory=mmap(nullptr,end_,PROT_READ,MAP_SHARED,fd_,0);
+        if (memory==MAP_FAILED) return {};
+        return JournalMap(static_cast<const char *>(memory),UnmapJournal{size_t(end_)});
+    }
+    std::string_view field(const Table &t,Ref r,unsigned col,const JournalMap &mapping) {
+        if (!mapping) return packed_field(t,view(r.pos,r.size),col);
+        if (r.pos>mapping.get_deleter().length || r.size>mapping.get_deleter().length-r.pos)
+            throw std::runtime_error("record outside mapped journal");
+        return packed_field(t,{mapping.get()+r.pos,r.size},col);
+    }
 
     Change define(const std::string &name, uint32_t pk, const std::vector<Column> &cols) const {
         if (exists(name)) fail("table_exists","table already exists");
