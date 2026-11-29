@@ -20,7 +20,8 @@ PLANS={"base":{"MV_NO_FLAT":"1","MV_FULL_SORT":"1","MV_NO_POSTINGS":"1","MV_SCAL
        "no_vector_cache":{"MV_NO_FLAT":"1"},"scalar":{"MV_SCALAR":"1"},
        "slow_quote":{"MV_SLOW_QUOTE":"1"},"previous":{"MV_SCALAR":"1","MV_SLOW_QUOTE":"1"},
        "copied_vectors":{"MV_NO_MAPPING":"1"},"reproject":{"MV_NO_PROJECT_REUSE":"1"},
-       "copied_reproject":{"MV_NO_MAPPING":"1","MV_NO_PROJECT_REUSE":"1"}}
+       "copied_reproject":{"MV_NO_MAPPING":"1","MV_NO_PROJECT_REUSE":"1"},
+       "general_json":{"MV_GENERAL_JSON":"1"},"always_plain":{"MV_PLAIN_MIN_BYTES":"0"}}
 
 
 def packet(i,sql):
@@ -102,10 +103,23 @@ def phase(name,args,f,fixture_wires):
                 for sql in f["sql"][:8]: c.sql(sql)
                 sample_memory("after_warmup")
             wires=fixture_wires[name]
+            sections=[int(" WHERE " in sql) for sql in f["sql"]] if name=="query" and args.split_query_time else None
             start=time.perf_counter()
-            observed=[exchange(c,w) for w in wires]
-            elapsed=time.perf_counter()-start
+            if sections is None:
+                observed=[exchange(c,w) for w in wires]
+                elapsed=time.perf_counter()-start
+            else:
+                per_kind=[0.0,0.0];observed=[];previous=start
+                for index,wire in zip(sections,wires):
+                    observed.append(exchange(c,wire))
+                    now=time.perf_counter()
+                    per_kind[index]+=now-previous
+                    previous=now
+                elapsed=previous-start
             res=dict(T=elapsed)
+            if sections is not None:
+                res["unfiltered_T"],res["filtered_T"]=per_kind
+            res["requests_at_least_4096"]=sum(len(w)-1>=4096 for w in wires)
             if samples:
                 sample_memory("after_query")
                 res["memory_samples"]=samples
@@ -147,6 +161,7 @@ def main():
     p.add_argument("--cgroup")
     p.add_argument("--temp")
     p.add_argument("--memory-breakdown",action="store_true")
+    p.add_argument("--split-query-time",action="store_true",help="time the filtered and unfiltered portions of the query batch")
     a=p.parse_args(); a.binary=a.binary.resolve()
     if a.cgroup=="delegated":
         suffix=Path("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip("/")

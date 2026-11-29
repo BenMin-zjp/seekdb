@@ -29,6 +29,8 @@ EOF
 
 示例使用空卷。第一次查询返回 `[[1,5.0]]`，重启后普通查询返回 `[[1,"甲"],[2,"乙"]]`。协议允许数字的等价 JSON 表示。直接运行二进制时可传 `--data-dir PATH`。每条成功的增删改返回整数 `affected_rows`，语义错误返回 `ok:false` 和错误码，同一连接可继续执行。
 
+标准输入中的简洁 ASCII execute 请求直接解析为 SQL 视图。带转义、Unicode、额外字段等请求交给通用 JSON 解析器。设置 `MV_GENERAL_JSON=1` 可复测通用路径，`MV_PLAIN_MIN_BYTES=4096` 可复测仅对大包启用的方案。
+
 ## 数据和查询
 
 每个表有一个 BIGINT 主键，可有 VARCHAR 和一个定长 VECTOR 列。数据库支持建表、多行插入、投影、更新、删除、标量比较与 AND、升降序、LIMIT 和 `CREATE VECTOR INDEX`。字符串长度按 Unicode 码点计，BIGINT 全程保持 64 位整数。向量直接从十进制转换为有限 float32，距离输出为欧氏距离。

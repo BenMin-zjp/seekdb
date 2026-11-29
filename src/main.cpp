@@ -1,4 +1,5 @@
 #include "query.hpp"
+#include "request.hpp"
 #include <iostream>
 namespace mv {
 class Engine {
@@ -133,7 +134,7 @@ class Engine {
 public:
     explicit Engine(const std::string &dir) : store_(dir),search_(store_) {}
     void close() { if (tx_) { store_.rollback(); search_.reset(); tx_=false; } }
-    Json execute(const std::string &sql) {
+    Json execute(std::string_view sql) {
         Tokens in(sql);
         if (in.eat("select")) return select(in);
         if (in.eat("insert")) return insert(in);
@@ -166,18 +167,33 @@ int main(int argc,char **argv) {
         Engine engine(argc==3?argv[2]:"/data");
         std::cout << "{\"type\":\"ready\"}\n" << std::flush;
         std::string line;
+        const bool plain_requests=!enabled("MV_GENERAL_JSON");
+        size_t minimum_plain_bytes=0;
+        if (const char *setting=std::getenv("MV_PLAIN_MIN_BYTES")) {
+            std::string_view text=setting;
+            size_t bytes=0;
+            auto [last,error]=std::from_chars(text.data(),text.data()+text.size(),bytes);
+            if (error==std::errc{} && last==text.data()+text.size()) minimum_plain_bytes=bytes;
+        }
         while (std::getline(std::cin,line)) {
             Json id=nullptr, result;
             bool done=false;
             try {
-                auto input=Json::parse(line); id=input.at("id");
-                auto op=input.at("op").get<std::string>();
-                if (op=="shutdown") { engine.close(); result=Json::object(); done=true; }
-                else if (op=="execute") {
-                    auto mode=input.value("search_mode","exact");
-                    if (mode!="exact" && mode!="ann") fail("invalid_mode","unknown search mode");
-                    result=engine.execute(input.at("sql").get_ref<const std::string &>());
-                } else fail("invalid_request","unknown operation");
+                PlainExecute request;
+                if (plain_requests && line.size()>=minimum_plain_bytes && RequestCursor(line).execute(request)) {
+                    id=request.id;
+                    result=engine.execute(request.sql);
+                } else {
+                    if (line.find('\0')!=std::string::npos) fail("invalid_request","unescaped NUL in JSON packet");
+                    auto input=Json::parse(line); id=input.at("id");
+                    auto op=input.at("op").get<std::string>();
+                    if (op=="shutdown") { engine.close(); result=Json::object(); done=true; }
+                    else if (op=="execute") {
+                        auto mode=input.value("search_mode","exact");
+                        if (mode!="exact" && mode!="ann") fail("invalid_mode","unknown search mode");
+                        result=engine.execute(input.at("sql").get_ref<const std::string &>());
+                    } else fail("invalid_request","unknown operation");
+                }
                 result["ok"]=true;
             } catch (const SqlError &e) {
                 result={{"ok",false},{"error",{{"code",e.code},{"message",e.what()}}}};
@@ -185,7 +201,7 @@ int main(int argc,char **argv) {
                 result={{"ok",false},{"error",{{"code","invalid_request"},{"message",e.what()}}}};
             }
             result["id"]=id;
-            std::cout << result.dump() << '\n' << std::flush;
+            std::cout << result.dump(-1,' ',false,Json::error_handler_t::replace) << '\n' << std::flush;
             if (done) return 0;
         }
         engine.close();
