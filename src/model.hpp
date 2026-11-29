@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "vector20.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -38,11 +39,12 @@ inline std::string lower(std::string s) {
 }
 enum class Type : uint8_t { integer, text, vector };
 struct Column { std::string name; Type type; uint32_t width = 0; };
-struct Ref { uint64_t pos; uint32_t size; };
+struct Ref { uint64_t pos; uint32_t size; bool packed20=false; };
 struct Table {
     std::string name;
     uint32_t id = 0, pk = 0;
     int vector_col = -1;
+    bool saw_packed20 = false;
     std::vector<Column> cols;
     std::map<Key, Ref> rows;
     std::string index_name;
@@ -149,8 +151,8 @@ inline double squared_distance(const void *coordinates,const float *b,size_t n) 
 inline Json json_value(const Value &v) {
     return std::visit([](const auto &x) -> Json { return x; }, v);
 }
-inline std::string_view packed_field(const Table &t,std::string_view body,unsigned col) {
-    const auto vector_bytes=size_t(t.cols[col].width)*sizeof(float);
+inline std::string_view packed_field(const Table &t,std::string_view body,unsigned col,bool packed20) {
+    const auto vector_bytes=vector_field_bytes(t.cols[col].width,packed20);
     if (col+1==t.cols.size() && t.cols[col].type==Type::vector && body.size()>=vector_bytes)
         return body.substr(body.size()-vector_bytes);
     Reader reader{body};
@@ -158,13 +160,13 @@ inline std::string_view packed_field(const Table &t,std::string_view body,unsign
         if (i==t.pk) continue;
         size_t count=sizeof(Key);
         if (t.cols[i].type==Type::text) count=reader.get<uint32_t>();
-        else if (t.cols[i].type==Type::vector) count=size_t(t.cols[i].width)*sizeof(float);
+        else if (t.cols[i].type==Type::vector) count=vector_field_bytes(t.cols[i].width,packed20);
         auto bytes=reader.take(count);
         if (i==col) return bytes;
     }
     throw std::logic_error("missing packed column");
 }
-inline std::string pack_row(const Table &t, const Row &row) {
+inline std::string pack_row(const Table &t, const Row &row, bool packed20) {
     std::string out;
     for (unsigned i = 0; i < t.cols.size(); ++i) {
         if (i == t.pk) continue;
@@ -173,14 +175,15 @@ inline std::string pack_row(const Table &t, const Row &row) {
         case Type::text: append_string(out, std::get<std::string>(row[i])); break;
         case Type::vector: {
             const auto &vec = std::get<Vec>(row[i]);
-            out.append(reinterpret_cast<const char *>(vec.data()), vec.size() * sizeof(float));
+            if (packed20) append_vector20(out,vec);
+            else out.append(reinterpret_cast<const char *>(vec.data()), vec.size() * sizeof(float));
             break;
         }
         }
     }
     return out;
 }
-inline Row unpack_row(const Table &t, Key pk, std::string_view data) {
+inline Row unpack_row(const Table &t, Key pk, std::string_view data, bool packed20) {
     Reader r{data};
     Row row;
     row.reserve(t.cols.size());
@@ -190,9 +193,9 @@ inline Row unpack_row(const Table &t, Key pk, std::string_view data) {
         else if (c.type == Type::integer) row.emplace_back(r.get<Key>());
         else if (c.type == Type::text) row.emplace_back(r.str());
         else {
-            auto bytes = r.take(size_t(c.width) * sizeof(float));
+            auto bytes = r.take(vector_field_bytes(c.width,packed20));
             Vec v(c.width);
-            std::memcpy(v.data(), bytes.data(), bytes.size());
+            load_vector(bytes.data(), c.width, packed20, v.data());
             row.emplace_back(std::move(v));
         }
     }

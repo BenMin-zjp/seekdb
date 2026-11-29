@@ -46,7 +46,7 @@ class Engine {
             }
             in.need(")"); Key key=std::get<Key>(row[t.pk]);
             if (t.rows.count(key) || !seen.insert(key).second) fail("duplicate_key","duplicate primary key");
-            changes.push_back({Op::put,t.id,key,pack_row(t,row)});
+            changes.push_back(store_.put(t,key,row));
         } while (in.eat(","));
         in.finish(); apply(changes);
         return {{"affected_rows",changes.size()}};
@@ -76,7 +76,7 @@ class Engine {
             auto row=store_.row(t,key,ref);
             if (!matches(row,where)) return;
             for (const auto &[c,v]:values) row[c]=v;
-            changes.push_back({update?Op::put:Op::erase,t.id,key,update?pack_row(t,row):std::string()});
+            changes.push_back(update ? store_.put(t,key,row) : Change{Op::erase,t.id,key,{}});
             ++affected; pending_bytes+=changes.back().body.size()+sizeof(Change);
             if (pending_bytes>=256*1024) flush();
         };

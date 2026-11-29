@@ -35,6 +35,8 @@ class Search {
     const bool float_screen_=!enabled("MV_NO_FP_SCREEN");
     const bool verify_=enabled("MV_CERT_VERIFY_ALL"), stats_=verify_ || enabled("MV_CERT_STATS");
     uint64_t shortlisted_=0,rejected_=0,checked_=0;
+    const bool wal_stats_=enabled("MV_WAL_STATS");
+    uint64_t copied20_=0,copied_raw_=0,mapped20_=0,mapped_raw_=0,mapped_decodes_=0;
     size_t budget_ = 8u << 20;
     struct Flat {
         Table *owner=nullptr;
@@ -42,13 +44,19 @@ class Search {
         Vec vectors;
         JournalMap mapping;
         std::vector<uint32_t> offsets;
+        std::vector<uint8_t> packed20;
+        Vec decode_buffer;
         int grouped=-1;
         ScanRange range;
         std::map<Value, std::vector<uint32_t>> groups;
     } flat_;
-    const char *address(size_t i,size_t dim) const {
-        if (flat_.mapping) return flat_.mapping.get()+flat_.offsets[i];
-        return reinterpret_cast<const char *>(flat_.vectors.data()+i*dim);
+    const char *address(size_t i,size_t dim) {
+        if (!flat_.mapping) return reinterpret_cast<const char *>(flat_.vectors.data()+i*dim);
+        const char *source=flat_.mapping.get()+flat_.offsets[i];
+        if (flat_.packed20.empty() || !flat_.packed20[i]) return source;
+        if (wal_stats_) ++mapped_decodes_;
+        decode_vector20(source,dim,flat_.decode_buffer.data());
+        return reinterpret_cast<const char *>(flat_.decode_buffer.data());
     }
     bool prepare(Table &t) {
         if (no_flat_ || t.vector_col < 0) return false;
@@ -57,22 +65,41 @@ class Search {
         const size_t count=t.rows.size();
         if (count>UINT32_MAX) return false;
         flat_={};
-        if (!no_mapping_ && count<=budget_/(sizeof(Key)+sizeof(uint32_t)))
-            flat_.mapping=db_.map_prefix(budget_-count*(sizeof(Key)+sizeof(uint32_t)));
-        if (flat_.mapping) flat_.offsets.reserve(count);
-        else {
-            if (count>budget_/(dim*sizeof(float)+sizeof(Key))) return false;
-            flat_.vectors.reserve(count*dim);
+        const bool packed=t.saw_packed20 && std::any_of(t.rows.begin(),t.rows.end(),
+            [](const auto &entry) { return entry.second.packed20; });
+        const bool fits_copy=count<=budget_/(dim*sizeof(float)+sizeof(Key));
+        // Expand a compact table once when its canonical snapshot fits. It replaces
+        // the journal mapping, so the same coordinates never occupy two snapshots.
+        if (!no_mapping_ && !(packed && fits_copy)) {
+            const size_t per_row=sizeof(Key)+sizeof(uint32_t)+(packed ? sizeof(uint8_t) : 0);
+            const size_t scratch=packed ? dim*sizeof(float) : 0;
+            if (scratch<=budget_ && count<=(budget_-scratch)/per_row)
+                flat_.mapping=db_.map_prefix(budget_-scratch-count*per_row);
+        }
+        if (flat_.mapping) {
+            flat_.offsets.reserve(count);
+            if (packed) {
+                flat_.packed20.reserve(count);
+                flat_.decode_buffer.resize(dim);
+            }
+        } else {
+            if (!fits_copy) return false;
+            flat_.vectors.resize(count*dim);
         }
         flat_.keys.reserve(count);
         for (auto [key,ref] : t.rows) {
             flat_.keys.push_back(key);
             auto bytes=db_.field(t,ref,t.vector_col,flat_.mapping);
-            if (flat_.mapping) flat_.offsets.push_back(static_cast<uint32_t>(bytes.data()-flat_.mapping.get()));
-            else {
-                size_t start=flat_.vectors.size();
-                flat_.vectors.resize(start+dim);
-                std::memcpy(flat_.vectors.data()+start,bytes.data(),bytes.size());
+            if (wal_stats_) {
+                if (flat_.mapping) ++(ref.packed20 ? mapped20_ : mapped_raw_);
+                else ++(ref.packed20 ? copied20_ : copied_raw_);
+            }
+            if (flat_.mapping) {
+                flat_.offsets.push_back(static_cast<uint32_t>(bytes.data()-flat_.mapping.get()));
+                if (packed) flat_.packed20.push_back(ref.packed20);
+            } else {
+                float *dest=flat_.vectors.data()+(flat_.keys.size()-1)*dim;
+                load_vector(bytes.data(),dim,ref.packed20,dest);
             }
         }
 #if defined(__x86_64__)
@@ -88,7 +115,8 @@ class Search {
         if (flat_.grouped==static_cast<int>(col)) return true;
         flat_.groups.clear(); flat_.grouped=-1;
         size_t bytes=flat_.keys.size()*sizeof(Key)+flat_.vectors.size()*sizeof(float)
-                     +flat_.offsets.size()*sizeof(uint32_t)+flat_.mapping.get_deleter().length;
+                     +flat_.offsets.size()*sizeof(uint32_t)+flat_.mapping.get_deleter().length
+                     +flat_.packed20.size()+flat_.decode_buffer.size()*sizeof(float);
         for (uint32_t i=0;i<flat_.keys.size();++i) {
             auto key=flat_.keys[i];
             Value value=key;
@@ -234,6 +262,11 @@ public:
         for (const auto &t:db_.tables()) if (!t->index_name.empty()) prepare(*t);
     }
     ~Search() {
+        if (wal_stats_)
+            std::fprintf(stderr,"MV_WAL_SNAPSHOT %llu %llu %llu %llu %llu\n",
+                static_cast<unsigned long long>(copied20_),static_cast<unsigned long long>(copied_raw_),
+                static_cast<unsigned long long>(mapped20_),static_cast<unsigned long long>(mapped_raw_),
+                static_cast<unsigned long long>(mapped_decodes_));
         if (stats_ && shortlisted_)
             std::fprintf(stderr,"MV_FP_STATS %llu %llu %llu\n",static_cast<unsigned long long>(shortlisted_),
                          static_cast<unsigned long long>(rejected_),static_cast<unsigned long long>(checked_));

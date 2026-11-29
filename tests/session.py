@@ -5,12 +5,13 @@ from pathlib import Path
 
 
 class Client:
-    def __init__(self, exe, data, env=None, cg=None, address_limit=None):
+    def __init__(self, exe, data, env=None, cg=None, address_limit=None, stderr=None):
         self.seq = 0
         self.exe, self.data = str(exe), str(data)
         self.env = dict(os.environ, **(env or {}))
         self.cg = cg
         self.address_limit = address_limit
+        self.stderr = stderr
         self.start()
 
     def start(self):
@@ -24,7 +25,7 @@ class Client:
                     resource.setrlimit(resource.RLIMIT_AS,(self.address_limit,self.address_limit))
         self.proc = subprocess.Popen([self.exe, "--data-dir", self.data],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     env=self.env, preexec_fn=enter)
+                                     env=self.env, preexec_fn=enter, stderr=self.stderr)
         assert json.loads(self.proc.stdout.readline()) == {"type": "ready"}
 
     def send(self, sql=None, mode="exact", shutdown=False):

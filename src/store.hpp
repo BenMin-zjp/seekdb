@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 namespace mv {
-enum class Op : uint8_t { create = 1, put, erase, index };
+enum class Op : uint8_t { create = 1, put, erase, index, put20 };
 struct Change { Op op; uint32_t table; Key key; std::string body; };
 struct UnmapJournal {
     size_t length=0;
@@ -22,6 +22,10 @@ class Store {
     static constexpr uint64_t footer = 0x31676f4c4244564dULL;
     static constexpr size_t record_header = 17;
     static constexpr size_t frame_header = 8;
+    const bool pack_writes_ = [] {
+        const char *s=std::getenv("MV_PACKED_WAL");
+        return !s || std::string_view(s)=="1";
+    }();
     int fd_ = -1;
     uint64_t end_ = 0, start_ = 0;
     bool pending_ = false;
@@ -93,7 +97,11 @@ class Store {
             else {
                 auto it = t.rows.find(key);
                 if (remember) undo_.push_back({op, tid, key, it == t.rows.end() ? std::nullopt : std::optional(it->second)});
-                if (op == Op::put) t.rows.insert_or_assign(key, body);
+                if (op == Op::put || op == Op::put20) {
+                    body.packed20 = (op == Op::put20);
+                    t.saw_packed20 |= body.packed20;
+                    t.rows.insert_or_assign(key, body);
+                }
                 else if (op == Op::erase) t.rows.erase(key);
                 else throw std::runtime_error("invalid journal operation");
                 return;
@@ -143,7 +151,7 @@ public:
     }
     bool exists(const std::string &name) const { return names_.count(lower(name)); }
     const auto &tables() const { return tables_; }
-    Row row(const Table &table, Key key, Ref r) { return unpack_row(table, key, view(r.pos, r.size)); }
+    Row row(const Table &table, Key key, Ref r) { return unpack_row(table, key, view(r.pos, r.size),r.packed20); }
     JournalMap map_prefix(size_t limit) const {
         if (!end_ || end_>limit || end_>UINT32_MAX) return {};
         auto memory=mmap(nullptr,end_,PROT_READ,MAP_SHARED,fd_,0);
@@ -151,12 +159,17 @@ public:
         return JournalMap(static_cast<const char *>(memory),UnmapJournal{size_t(end_)});
     }
     std::string_view field(const Table &t,Ref r,unsigned col,const JournalMap &mapping) {
-        if (!mapping) return packed_field(t,view(r.pos,r.size),col);
+        if (!mapping) return packed_field(t,view(r.pos,r.size),col,r.packed20);
         if (r.pos>mapping.get_deleter().length || r.size>mapping.get_deleter().length-r.pos)
             throw std::runtime_error("record outside mapped journal");
-        return packed_field(t,{mapping.get()+r.pos,r.size},col);
+        return packed_field(t,{mapping.get()+r.pos,r.size},col,r.packed20);
     }
 
+    Change put(const Table &t, Key key, const Row &row) const {
+        const bool compact = pack_writes_ && t.vector_col >= 0 &&
+                             can_pack_vector20(std::get<Vec>(row[t.vector_col]));
+        return {compact ? Op::put20 : Op::put,t.id,key,pack_row(t,row,compact)};
+    }
     Change define(const std::string &name, uint32_t pk, const std::vector<Column> &cols) const {
         if (exists(name)) fail("table_exists","table already exists");
         std::string body; append_string(body,name); append_binary(body,pk);

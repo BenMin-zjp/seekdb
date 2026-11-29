@@ -65,3 +65,7 @@ python3 protocol_check/run.py --image minivectordb:local --output public-results
 
 主键目录与普通排序的记录引用随行数增长。一个请求的返回结果在内存中编码为一行 JSON。日志按事务追加，大量反复更新会增加磁盘占用。并发客户端和断电恢复超出本题的故障模型。本轮 Prompt 的可见对话及验证证据保存在 [agent/conversation.json](agent/conversation.json)。
 
+
+### Lossless vector journal rows
+
+By default, writes pack a vector only when every original binary32 word can be reconstructed bit for bit from its top twenty bits. Other vectors use the original storage format. The new reader accepts both row types in one journal, including updates, rollbacks and restarts. Set `MV_PACKED_WAL=0` to write only the original format. The previous executable can read journals containing only its original row types.
